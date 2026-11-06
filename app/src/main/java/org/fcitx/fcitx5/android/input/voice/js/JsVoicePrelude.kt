@@ -37,6 +37,7 @@ var foxy = {
     register: function (p) { __plugin = p; return p; }
   },
   app: {
+    sleep: function (milliseconds) { return __n_appSleep(Number(milliseconds)); },
     register: function (app) {
       if (!app || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(app.id) ||
           typeof app.onOpen !== "function" || __apps[app.id]) throw new Error("Invalid or duplicate app ID");

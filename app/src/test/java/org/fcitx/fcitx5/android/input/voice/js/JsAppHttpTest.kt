@@ -38,6 +38,22 @@ class JsAppHttpTest {
         assertFalse(result.toString().contains("test-secret"))
     }
 
+    @Test fun revokedPermissionAfterCredentialReadPreventsSending() = runBlocking {
+        var approved = true
+        var requests = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            requests++
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("{}".toResponseBody()).build()
+        }.build()
+        val http = JsAppHttp({ check(approved) { "Permission revoked" }; it.toHttpUrl() },
+            { approved = false; "test-secret" }, client)
+        assertTrue(runCatching { http.request(buildJsonObject {
+            put("url", "https://approved.example/"); put("credential", "apiKey")
+        }) }.isFailure)
+        assertEquals(0, requests)
+    }
+
     @Test fun anthropicCredentialsAreInjectedWithoutBearerAndVersionHeaderIsPreserved() = runBlocking {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             assertEquals("anthropic-secret", chain.request().header("x-api-key"))
@@ -64,12 +80,12 @@ class JsAppHttpTest {
     }
     private fun tlsServer(): Pair<okhttp3.mockwebserver.MockWebServer, OkHttpClient> {
         val certificate = okhttp3.tls.HeldCertificate.Builder().commonName("localhost")
-            .addSubjectAlternativeName("localhost").build()
+            .addSubjectAlternativeName("localhost").addSubjectAlternativeName("127.0.0.1").build()
         val serverTls = okhttp3.tls.HandshakeCertificates.Builder().heldCertificate(certificate).build()
         val trust = okhttp3.tls.HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
         val server = okhttp3.mockwebserver.MockWebServer()
         server.useHttps(serverTls.sslSocketFactory(), false)
-        server.start()
+        server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
         return server to OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY)
             .sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
     }
@@ -85,7 +101,7 @@ class JsAppHttpTest {
                 put("url", endpoint.toString()); put("method", "POST"); put("body", "{}")
             })
             val actual = server.takeRequest(5, java.util.concurrent.TimeUnit.SECONDS)!!
-            assertEquals("localhost:" + server.port, actual.getHeader("Host") ?: actual.getHeader(":authority"))
+            assertEquals(endpoint.host + ":" + server.port, actual.getHeader("Host") ?: actual.getHeader(":authority"))
             assertEquals("/v1/responses", actual.path)
             assertTrue(runCatching { http.request(buildJsonObject {
                 put("url", endpoint.toString())
@@ -131,6 +147,25 @@ class JsAppHttpTest {
             request.cancelAndJoin()
             withTimeout(5000) { cancelled.await() }
             assertTrue(request.isCancelled)
+        } finally { server.shutdown() }
+    }
+
+    @Test fun requestTimeoutBoundsAStalledResponse() = runBlocking {
+        val (server, client) = tlsServer()
+        try {
+            server.enqueue(okhttp3.mockwebserver.MockResponse()
+                .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
+            val started = System.nanoTime()
+            val result = runCatching {
+                withTimeout(5000) {
+                    JsAppHttp({ it.toHttpUrl() }, { null }, client).request(buildJsonObject {
+                        put("url", server.url("/timeout").toString()); put("timeoutMs", 300)
+                    })
+                }
+            }
+            assertTrue(result.exceptionOrNull().toString(), result.exceptionOrNull() is java.io.IOException)
+            assertTrue(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 5000)
+            assertEquals(1, server.requestCount)
         } finally { server.shutdown() }
     }
 

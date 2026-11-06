@@ -3,6 +3,7 @@
   Copyright Google LLC. Apache License 2.0.
   Source: https://github.com/google/material-design-icons/blob/master/symbols/android/auto_awesome/materialsymbolsoutlined/auto_awesome_24px.xml
   License: https://github.com/google/material-design-icons/blob/master/LICENSE
+  Local license copy: artwork/material-symbols-LICENSE.txt
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"

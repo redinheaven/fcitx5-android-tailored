@@ -22,6 +22,9 @@ internal class JsAppHttp(
         val url = options.text("url")
         require(url.startsWith("https://", ignoreCase = true)) { "HTTPS is required" }
         val destination = checkUrl(url)
+        val timeout = options["timeoutMs"]?.let { (it as? JsonPrimitive)?.longOrNull
+            ?: error("Invalid HTTP timeout") } ?: 60_000L
+        require(timeout in 1..60_000L) { "Invalid HTTP timeout" }
         val method = options.text("method").ifBlank { "GET" }.uppercase()
         require(method in setOf("GET", "POST", "PUT", "PATCH", "DELETE")) { "Unsupported HTTP method" }
         val body = options.text("body")
@@ -38,7 +41,10 @@ internal class JsAppHttp(
             .method(method, if (method == "GET") null else body.toRequestBody(contentType.toMediaType()))
             .apply { headers.forEach { (name, value) -> header(name, value) } }.build()
         return suspendCancellableCoroutine { continuation ->
+            // Credentials may involve storage/keystore work; grants can change during it.
+            check(checkUrl(url) == destination) { "Endpoint changed before sending" }
             val call = client.newCall(request)
+            call.timeout().timeout(timeout, TimeUnit.MILLISECONDS)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {

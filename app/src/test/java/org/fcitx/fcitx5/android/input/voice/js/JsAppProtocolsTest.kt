@@ -36,6 +36,7 @@ class JsAppProtocolsTest {
             "${provider}MaxTokens" to "2048") + extra
         suspend fun initialize() {
             JsVoiceStubNatives.install(js, "zh-CN")
+            installJsAppDelay(js) {}
             js.function("__n_appEditor") { args ->
                 editor += args[0].toString() to args[1].toString()
                 if (args[0] == "getSelection") "原文" else null
@@ -165,6 +166,44 @@ class JsAppProtocolsTest {
         reject("anthropic", """{"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}]}""", "未完整")
         for (status in listOf("incomplete", "in_progress", "failed", "cancelled")) {
             reject("responses", """{"status":"$status","output_text":"partial","incomplete_details":{"reason":"max_output_tokens"}}""", "未完整")
+        }
+    }
+
+    @Test fun chatTruncationRefusalsAndToolCallsNeverBecomeEditorOutput() = runBlocking {
+        for (reason in listOf("length", "tool_calls", "function_call")) {
+            reject("chat", """{"choices":[{"finish_reason":"$reason","message":{"content":"partial"}}]}""", "未完整")
+        }
+        reject("chat", """{"choices":[{"finish_reason":"content_filter","message":{"content":"partial"}}]}""", "拒绝")
+        reject("chat", """{"choices":[{"finish_reason":"stop","message":{"content":"partial","refusal":"declined"}}]}""", "拒绝")
+    }
+
+    @Test fun transientErrorsWaitBeforeRetryingTheRealScript() = runBlocking {
+        Harness("chat").use { h ->
+            h.initialize()
+            h.replies += 429 to """{"error":{"message":"rate limit"}}"""
+            h.replies += 200 to """{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"""
+            val elapsed = kotlin.system.measureTimeMillis { h.invoke("send") }
+            assertEquals(2, h.requests.size)
+            assertEquals("setComposition" to "ok", h.editor.last())
+            assertTrue("A retry must actually back off, elapsed=$elapsed", elapsed >= 850)
+        }
+    }
+
+    @Test fun slowTransportErrorsAreNotRetriedOutsideTheBudget() = runBlocking {
+        Harness("chat").use { h ->
+            h.initialize()
+            h.js.evaluate<Any?>("""
+                var testNow = 0; Date.now = function () { return testNow; };
+                var realRequest = foxy.http.request;
+                foxy.http.request = async function (options) {
+                    try { return await realRequest(options); } finally { testNow += 25000; }
+                };
+            """.trimIndent())
+            h.transportErrors += "socket timeout"
+            h.replies += 200 to """{"choices":[{"message":{"content":"late"}}]}"""
+            h.invoke("send")
+            assertEquals(1, h.requests.size)
+            h.assertNoOutput()
         }
     }
 

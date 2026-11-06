@@ -450,7 +450,8 @@ function extractContent(data) {
       } else if (Array.isArray(message.content)) {
         content = message.content.map(part => {
           if (typeof part === "string") return part;
-          if (part && typeof part.text === "string") return part.text;
+          if (part && typeof part.text === "string" &&
+              (!part.type || part.type === "text" || part.type === "output_text")) return part.text;
           return "";
         }).join("");
       }
@@ -487,6 +488,19 @@ function extractProtocolContent(data, protocol, t) {
       .map(block => block.text).join("");
     return (text || (typeof data.output_text === "string" ? data.output_text : "")).trim();
   }
+  const choices = data.choices || (data.data && data.data.choices);
+  const choice = Array.isArray(choices) ? choices[0] : null;
+  if (choice) {
+    const message = choice.message || choice.delta || {};
+    if (choice.finish_reason === "content_filter" || message.refusal ||
+        (Array.isArray(message.content) && message.content.some(part => part && part.type === "refusal"))) {
+      throw new Error(t.refusedResult);
+    }
+    if (["length", "tool_calls", "function_call"].includes(choice.finish_reason) ||
+        (Array.isArray(message.tool_calls) && message.tool_calls.length) || message.function_call) {
+      throw new Error(t.incompleteResult);
+    }
+  }
   return extractContent(data);
 }
 
@@ -517,8 +531,7 @@ const RETRY_TOTAL_BUDGET_MS = 60000;
 const RETRYABLE_PATTERN = /throttl|rate.?limit|too many requests|quota|overload|busy|try again|temporar|timeout|timed out/i;
 
 function sleep(ms) {
-  if (typeof setTimeout !== "function") return Promise.resolve();
-  return new Promise(resolve => setTimeout(resolve, ms));
+  return foxy.app.sleep(ms);
 }
 
 // 这些错误重试多少次都不会好（模型不存在、密钥无效、余额不足），直接报错。
@@ -538,14 +551,19 @@ async function postWithRetry(options, t, protocol) {
   while (attempts < RETRY_ATTEMPTS) {
     attempts += 1;
     const attemptStartedAt = Date.now();
+    const remaining = RETRY_TOTAL_BUDGET_MS - (attemptStartedAt - startedAt);
+    if (remaining <= 0) throw lastError || new Error(t.incompleteResult);
+    const retryDelay = RETRY_STEP_MS * attempts;
+    const exhausted = () => attempts >= RETRY_ATTEMPTS || Date.now() - attemptStartedAt > 20000 ||
+      Date.now() - startedAt + retryDelay >= RETRY_TOTAL_BUDGET_MS;
     let response = null;
     try {
-      response = JSON.parse(await foxy.http.request(options));
+      response = JSON.parse(await foxy.http.request({...options, timeoutMs: remaining}));
     } catch (transportError) {
       lastError = transportError instanceof Error ? transportError : new Error(String(transportError));
       lastError.attempts = attempts;
-      if (FATAL_PATTERN.test(lastError.message) || attempts >= RETRY_ATTEMPTS) throw lastError;
-      await sleep(RETRY_STEP_MS * attempt_scale(attempts));
+      if (FATAL_PATTERN.test(lastError.message) || exhausted()) throw lastError;
+      await sleep(retryDelay);
       continue;
     }
     const body = String(response.body || "");
@@ -558,17 +576,11 @@ async function postWithRetry(options, t, protocol) {
       lastError = new Error("HTTP " + response.status + " " + extractError(data, body).slice(0, 160));
     }
     lastError.attempts = attempts;
-    const slowAttempt = Date.now() - attemptStartedAt > 20000;
-    const outOfBudget = Date.now() - startedAt > RETRY_TOTAL_BUDGET_MS;
-    if (attempts >= RETRY_ATTEMPTS || slowAttempt || outOfBudget) throw lastError;
+    if (exhausted()) throw lastError;
     if (!isRetryable(response.status, body)) throw lastError;
-    await sleep(RETRY_STEP_MS * attempt_scale(attempts));
+    await sleep(retryDelay);
   }
   throw lastError || new Error(t.requestFailed);
-}
-
-function attempt_scale(attempts) {
-  return attempts;
 }
 
 // 各家中转站对模型名大小写/空格的规矩不一样，这里做统一清洗。
@@ -744,7 +756,7 @@ function dialogSpec(t, title, purposeId, input) {
 foxy.plugin.register({
   id: "llm-assistant",
   name: stringsFor(foxy.locale).name,
-  version: "1.23.1-fx",
+  version: "1.23.2-fx",
   hosts: [],
   features: [],
   configure(ui, locale) {

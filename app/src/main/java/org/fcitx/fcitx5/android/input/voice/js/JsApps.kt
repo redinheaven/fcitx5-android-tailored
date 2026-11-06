@@ -109,6 +109,7 @@ internal object JsApps {
             js = engine
             withContext(Dispatchers.IO) {
                 JsVoiceStubNatives.install(engine, locale)
+                installJsAppDelay(engine) { withContext(Dispatchers.Main.immediate) { ensureCurrent() } }
                 engine.asyncFunction("__n_appEditor") { args -> withContext(Dispatchers.Main.immediate) {
                     requireNotNull(editor).call(args.getOrNull(0).toString(), args.getOrNull(1).toString())
                 } }
